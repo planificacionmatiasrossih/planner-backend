@@ -67,18 +67,22 @@ function estadoUso() {
 // Devuelve null si Mapbox no está configurado, se pasó el límite seguro, o
 // la consulta falló — en cualquiera de esos casos, quien llama esta función
 // debe seguir con el camino de respaldo (Nominatim / centro de la comuna).
+// CAMBIO: antes devolvía el primer resultado de cualquier tipo. Si Mapbox no
+// encontraba la calle, devolvía el punto de la COMUNA o del barrio ("place",
+// "neighborhood") y el motor lo marcaba como dirección exacta. Ahora:
+//   - solo se aceptan resultados de tipo "address" (calles/direcciones);
+//   - se piden 5 candidatos y se devuelven todos con su comuna, para que el
+//     motor elija uno que de verdad esté en la comuna del pedido;
+//   - cada candidato indica si Mapbox encontró el NÚMERO (conNumero) o solo la calle.
+// Devuelve una lista (puede ser vacía) o null si Mapbox no está disponible.
 async function geocodificarConMapbox(direccion, comuna) {
   if (!TOKEN) return null;
   if (!incrementarYRevisar('geocoding')) return null;
   try {
     const query = encodeURIComponent((direccion || '') + ', ' + (comuna || '') + ', Región Metropolitana, Chile');
-    // proximity + bbox: le decimos a Mapbox que priorice y limite los
-    // resultados a la zona de Santiago (caja que cubre la Región
-    // Metropolitana con margen), para que un nombre de calle genérico no
-    // termine matcheando una calle del mismo nombre en otra región de Chile.
     const url = 'https://api.mapbox.com/geocoding/v5/mapbox.places/' + query + '.json'
-      + '?access_token=' + TOKEN + '&limit=1&country=cl&language=es'
-      + '&proximity=-70.6865,-33.2845'
+      + '?access_token=' + TOKEN + '&limit=5&country=cl&language=es&types=address'
+      + '&proximity=-70.6865,-33.4489'
       + '&bbox=-71.8,-34.6,-69.8,-32.5';
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 9000);
@@ -90,11 +94,11 @@ async function geocodificarConMapbox(direccion, comuna) {
     }
     if (!resp.ok) return null;
     const data = await resp.json();
-    const feature = data && data.features && data.features[0];
-    if (feature && Array.isArray(feature.center)) {
-      return { lat: feature.center[1], lon: feature.center[0] };
-    }
-    return null;
+    return ((data && data.features) || [])
+      .filter(function (f) { return Array.isArray(f.center) && Array.isArray(f.place_type) && f.place_type.indexOf('address') >= 0; })
+      .map(function (f) {
+        return { lat: f.center[1], lon: f.center[0], comunas: comunasDeFeature(f), conNumero: !!f.address, relevancia: f.relevance || 0 };
+      });
   } catch (e) {
     return null;
   }

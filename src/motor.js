@@ -146,6 +146,7 @@ const COMUNAS = {
   "MARIA PINTO":{sub:"SURPONIENTE",lon:-71.1217,lat:-33.5192},
   "SAN JOSE DE MAIPO":{sub:"SURORIENTE",lon:-70.3519,lat:-33.6445},
   "ALHUE":{sub:"SURPONIENTE",lon:-71.0897,lat:-34.0397},
+  "SAN PEDRO":{sub:"SURPONIENTE",lon:-71.4500,lat:-33.8833},
 
   "PUENTE ALTO":{sub:"SURORIENTE",lon:-70.5756,lat:-33.6117},
   "LA FLORIDA":{sub:"SURORIENTE",lon:-70.5833,lat:-33.5333},
@@ -171,7 +172,7 @@ const MACRO_COLOR_HEX = {A:"#7C93B8", B:"#8FA888", C:"#B8916F", D:"#8F7CA6"};
 
 const PERIFERICO_SUR = new Set([
   "PADRE HURTADO","PENAFLOR","TALAGANTE","EL MONTE","MELIPILLA","CURACAVI",
-  "ISLA DE MAIPO","BUIN","PAINE","CALERA DE TANGO","MARIA PINTO","ALHUE"
+  "ISLA DE MAIPO","BUIN","PAINE","CALERA DE TANGO","MARIA PINTO","ALHUE","SAN PEDRO"
 ]);
 
 const CORREDORES = {
@@ -363,10 +364,68 @@ function coordStop(s){
   return coordFallbackComuna(s);
 }
 
+/* CAMBIO: antes se cortaba en el PRIMER número ("Av. 21 de Mayo 450" → "Av. 21",
+   "Calle 5 Norte 123" → "Calle 5"). Ahora se quitan los complementos que vienen
+   DESPUÉS del número (depto, bodega, local, oficina…) y se corta en el ÚLTIMO número. */
 function direccionBaseParaGeo(direccion){
   if(!direccion) return direccion;
-  const m=String(direccion).match(/^(.*?\d+)\b/);
-  return m ? m[1].trim() : direccion;
+  let t=String(direccion).replace(/\s+/g,' ').trim();
+  t=t.split(',')[0];
+  t=t.replace(/\b(N[°ºO]\.?|NRO\.?|NUM\.?)\s*(?=\d)/gi,' ').replace(/#\s*(?=\d)/g,' ');
+  t=t.replace(/^(.*?\d+[A-Z]?)\s+(DEPTO|DPTO|DEPARTAMENTO|DEP|BODEGA|BOD|LOCAL|LOC|OFICINA|OF|OFIC|MODULO|MÓDULO|MOD|BLOCK|BLOCKS|BLOQUE|TORRE|PISO|GALPON|GALPÓN|CASA|SITIO|LOTE|INTERIOR|INT)\b.*$/i,'$1');
+  t=t.replace(/\s+/g,' ').trim();
+  const m=t.match(/^(.*\d+)/);
+  return (m ? m[1] : t).trim() || direccion;
+}
+/* Solo la calle, sin número (2º intento de la cascada). */
+function calleSinNumeroParaGeo(direccion){
+  const base=direccionBaseParaGeo(direccion)||'';
+  const sinNum=base.replace(/\s*\d+[A-Z]?\s*$/i,'').trim();
+  return sinNum.length>=4 && sinNum!==base ? sinNum : '';
+}
+function _tituloComuna(key){ return String(key||'').split(' ').map(function(w){ return w.charAt(0)+w.slice(1).toLowerCase(); }).join(' '); }
+/* ¿Alguno de estos nombres de lugar corresponde a la comuna del pedido? */
+function _nombresIncluyenComuna(nombres, comuna){
+  const obj=comunaKeyResuelta(comuna); if(!obj) return false;
+  return (nombres||[]).some(function(n){
+    const k=comunaKeyResuelta(String(n||'').replace(/^comuna de /i,''));
+    return k===obj || (obj==='SANTIAGO CENTRO' && k==='SANTIAGO');
+  });
+}
+/* Un resultado se acepta si su comuna coincide con la del pedido; si el servicio no
+   informó comuna, solo si cae a ≤4 km del centro de la comuna. (Antes: cualquier
+   punto a ≤40 km, lo que cubre casi toda Santiago.) */
+function _candidatoEnComuna(s, lat, lon, nombres){
+  if(!esUbicacionPlausibleRM(lat, lon)) return false;
+  if(_nombresIncluyenComuna(nombres, s.comuna)) return true;
+  const c=s && s._comunaInfo;
+  if(c && Number.isFinite(c.lat) && Number.isFinite(c.lon)) return haversine(lon,lat,c.lon,c.lat)<=4;
+  return false;
+}
+/* Nominatim pide máximo 1 consulta por segundo y que el programa se identifique.
+   La pausa ahora se aplica SOLO a Nominatim (antes se esperaba 1,1 s por dirección
+   aunque respondiera Mapbox, que no lo necesita). */
+let _nominatimUltima=0;
+const NOMINATIM_UA='TorreDespachoRM-planner-backend/1.0 (planificacion de rutas)';
+async function _nominatimBuscar(params){
+  const espera=_nominatimUltima+1100-Date.now(); if(espera>0) await sleep(espera);
+  _nominatimUltima=Date.now();
+  const ctrl=new AbortController(); const timer=setTimeout(function(){ctrl.abort();},9000);
+  try{
+    const qs=Object.keys(params).map(function(k){ return k+'='+encodeURIComponent(params[k]); }).join('&');
+    const resp=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=cl&addressdetails=1&'+qs,{headers:{'Accept-Language':'es-CL,es;q=0.9','User-Agent':NOMINATIM_UA},signal:ctrl.signal});
+    if(!resp.ok) throw new Error('Nominatim HTTP '+resp.status);
+    const data=await resp.json();
+    return Array.isArray(data)?data:[];
+  } finally { clearTimeout(timer); }
+}
+function _nombresNominatim(x){
+  const a=(x&&x.address)||{};
+  return [a.city,a.town,a.village,a.municipality,a.suburb,a.city_district,a.county,a.hamlet].filter(Boolean);
+}
+function _aplicarGeo(s, key, lat, lon, nivel, fuente){
+  s.lat=lat; s.lon=lon; s._geoNivel=nivel; s._geoExact=(nivel==='direccion'); s._geoSource=fuente; s._geoError='';
+  geoCache[key]={lat:lat,lon:lon,nivel:nivel,savedAt:Date.now()}; guardarGeoCache();
 }
 
 // "Ubicación imposible": caja que cubre la Región Metropolitana con un
@@ -403,42 +462,64 @@ function esUbicacionPlausibleParaStop(s, lat, lon){
   return true; // sin comuna identificada todavía: nos quedamos solo con el chequeo de la RM
 }
 
+/* CASCADA de ubicación (cada nivel queda en s._geoNivel):
+     1) dirección exacta (calle + número) en la comuna — Mapbox y luego Nominatim → 'direccion'
+     2) solo la calle (sin número) en la comuna                                 → 'calle'
+     3) centro de la comuna                                                       → 'comuna'
+   Solo el nivel 1 cuenta como exacta (_geoExact=true). Los niveles 2 y 3 aparecen
+   en el HTML como "Ubicada por calle" / "Dirección aprox. — revisar". */
 async function geocodificarUno(s, force){
   const key=geoKey(s.direccion,s.comuna);
-  if(!force && geoCache[key] && esUbicacionPlausibleParaStop(s, geoCache[key].lat, geoCache[key].lon)){
-    s.lat=geoCache[key].lat; s.lon=geoCache[key].lon; s._geoExact=true; s._geoSource='cache'; return {ok:true,network:true};
+  const ch=geoCache[key];
+  if(!force && ch && esUbicacionPlausibleParaStop(s, ch.lat, ch.lon)){
+    /* entradas antiguas del caché no tienen nivel: se tratan como dirección (igual que antes) */
+    s.lat=ch.lat; s.lon=ch.lon; s._geoNivel=ch.nivel||'direccion'; s._geoExact=(s._geoNivel==='direccion'); s._geoSource='cache';
+    return {ok:true,network:true};
   }
-  const direccionParaBuscar=direccionBaseParaGeo(s.direccion);
-
-  // Primero se intenta con Mapbox (más preciso con direcciones con errores
-  // de tipeo o abreviaciones raras). Si no hay token configurado, si se
-  // llegó al límite seguro del mes, o si falla por cualquier motivo, esta
-  // función devuelve null y seguimos con Nominatim exactamente como antes
-  // — ningún comportamiento previo se pierde, Mapbox solo se suma arriba.
-  const viaMapbox = await mapbox.geocodificarConMapbox(direccionParaBuscar, s.comuna);
-  if (viaMapbox && esUbicacionPlausibleParaStop(s, viaMapbox.lat, viaMapbox.lon)) {
-    s.lat=viaMapbox.lat; s.lon=viaMapbox.lon; s._geoExact=true; s._geoSource='mapbox';
-    geoCache[key]={lat:s.lat,lon:s.lon,savedAt:Date.now()}; guardarGeoCache(); return {ok:true,network:true};
-  }
-
-  const query=encodeURIComponent((direccionParaBuscar||'')+', '+(s.comuna||'')+', Región Metropolitana, Chile');
-  const ctrl=new AbortController(); const timer=setTimeout(function(){ctrl.abort();},9000);
+  const base=direccionBaseParaGeo(s.direccion)||'';
+  const comunaTxt=_tituloComuna(comunaKeyResuelta(s.comuna));
   let networkOk=false;
-  try{
-    const resp=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=cl&addressdetails=1&q='+query,{headers:{'Accept-Language':'es-CL,es;q=0.9'},signal:ctrl.signal});
-    if(!resp.ok) throw new Error('Nominatim HTTP '+resp.status);
-    networkOk=true; // el servidor respondió: la red funciona, aunque no haya resultado para esta dirección puntual
-    const data=await resp.json();
-    const lat=data && data[0] && parseFloat(data[0].lat);
-    const lon=data && data[0] && parseFloat(data[0].lon);
-    if(esUbicacionPlausibleParaStop(s,lat,lon)){
-      s.lat=lat; s.lon=lon; s._geoExact=true; s._geoSource='nominatim';
-      geoCache[key]={lat:s.lat,lon:s.lon,savedAt:Date.now()}; guardarGeoCache(); return {ok:true,network:true};
+  let mejorCalle=null; // primer resultado "solo calle" válido, por si no aparece el número
+
+  // 1a) Mapbox (si hay token y cupo). Solo resultados tipo dirección, dentro de la comuna.
+  const candMb = await mapbox.geocodificarConMapbox(base, comunaTxt);
+  if(Array.isArray(candMb)){
+    networkOk=true;
+    const validos=candMb.filter(function(c){ return _candidatoEnComuna(s, c.lat, c.lon, c.comunas); });
+    const conNum=validos.find(function(c){ return c.conNumero; });
+    if(conNum){ _aplicarGeo(s,key,conNum.lat,conNum.lon,'direccion','mapbox'); return {ok:true,network:true}; }
+    if(validos[0]) mejorCalle={lat:validos[0].lat, lon:validos[0].lon, fuente:'mapbox'};
+  }
+
+  // 1b) Nominatim estructurado y 1c) en texto libre; 2) solo la calle.
+  const intentos=[
+    {nivel:'direccion', params:{street:base, city:comunaTxt, state:'Región Metropolitana de Santiago', country:'Chile'}},
+    {nivel:'direccion', params:{q:base+', '+comunaTxt+', Región Metropolitana, Chile'}}
+  ];
+  const calle=calleSinNumeroParaGeo(s.direccion);
+  if(calle && !mejorCalle) intentos.push({nivel:'calle', params:{street:calle, city:comunaTxt, state:'Región Metropolitana de Santiago', country:'Chile'}});
+  for(const it of intentos){
+    try{
+      const data=await _nominatimBuscar(it.params);
+      networkOk=true; // el servidor respondió aunque no haya resultado para esta dirección
+      const ok=data.find(function(x){ return _candidatoEnComuna(s, parseFloat(x.lat), parseFloat(x.lon), _nombresNominatim(x)); });
+      if(ok){
+        let nivel=it.nivel;
+        /* si el número no existe, Nominatim devuelve igual la calle (sin house_number) */
+        if(nivel==='direccion' && /\d/.test(base) && !(ok.address && ok.address.house_number) && ['building','shop','amenity','office'].indexOf(ok.category)<0) nivel='calle';
+        if(nivel==='direccion'){ _aplicarGeo(s,key,parseFloat(ok.lat),parseFloat(ok.lon),'direccion','nominatim'); return {ok:true,network:true}; }
+        if(!mejorCalle) mejorCalle={lat:parseFloat(ok.lat), lon:parseFloat(ok.lon), fuente:'nominatim'};
+      }
+    }catch(e){
+      s._geoError=e && e.name==='AbortError' ? 'Tiempo de espera agotado' : (e.message||'Error de geocodificación');
+      if(!networkOk) break; // sin red no tiene sentido seguir probando variantes
     }
-  }catch(e){ s._geoError=e && e.name==='AbortError' ? 'Tiempo de espera agotado' : (e.message||'Error de geocodificación'); }
-  finally{ clearTimeout(timer); }
+  }
+  if(mejorCalle){ _aplicarGeo(s,key,mejorCalle.lat,mejorCalle.lon,'calle',mejorCalle.fuente); return {ok:true,network:true}; }
+
+  // 3) centro de la comuna (no se guarda en caché: se reintenta la próxima vez)
   const fb=coordFallbackComuna(s);
-  if(fb){ s.lat=fb.lat; s.lon=fb.lon; s._geoExact=false; s._geoSource='comuna'; }
+  if(fb){ s.lat=fb.lat; s.lon=fb.lon; s._geoExact=false; s._geoNivel='comuna'; s._geoSource='comuna'; }
   return {ok:false,network:networkOk};
 }
 
@@ -462,11 +543,11 @@ async function geocodificarStops(stops, forceKeys, onProgress){
     if(!force && cached){ await geocodificarUno(s,false); if(onProgress) onProgress(i+1,lista.length); continue; }
     if(redCortada){
       const fb=coordFallbackComuna(s);
-      if(fb){ s.lat=fb.lat; s.lon=fb.lon; s._geoExact=false; s._geoSource='comuna'; s._geoError='Red no disponible: se usó el centro de la comuna'; }
+      if(fb){ s.lat=fb.lat; s.lon=fb.lon; s._geoExact=false; s._geoNivel='comuna'; s._geoSource='comuna'; s._geoError='Red no disponible: se usó el centro de la comuna'; }
       if(onProgress) onProgress(i+1,lista.length);
       continue;
     }
-    if(!first) await sleep(1100); first=false;
+    first=false; /* la pausa de 1,1 s la aplica _nominatimBuscar() solo cuando se consulta Nominatim */
     const r=await geocodificarUno(s,force);
     if(r.network){ fallasDeRedSeguidas=0; } else { fallasDeRedSeguidas++; if(fallasDeRedSeguidas>=3) redCortada=true; }
     if(onProgress) onProgress(i+1,lista.length);
@@ -2064,8 +2145,15 @@ async function planificar(pedidosRaw, fleetDisponible, onGeoProgress){
     // (posiblemente) mejorado por OSRM. Si Mapbox falla, o devuelve un
     // número imposible para una ruta dentro de la Región Metropolitana, se
     // queda el número que ya haya calculado el paso anterior.
-    const puntos=[BASE_LAMPA, ...r.stopsOrdenados.map(function(s){return {lat:s.lat,lon:s.lon};})];
-    const real = await mapbox.calcularRutaRealMapbox(puntos);
+    /* CAMBIO: BASE_LAMPA guarda la longitud como "lng", pero Mapbox lee "lon": el
+       primer punto quedaba sin longitud, la consulta fallaba SIEMPRE en silencio y
+       nunca se usaba el km real. Además faltaba el regreso a la base al final
+       (el resto del sistema cuenta la ruta como ida + regreso). Mapbox acepta
+       máximo 25 puntos: rutas más largas se quedan con el km de OSRM. */
+    const base={lat:BASE_LAMPA.lat, lon:BASE_LAMPA.lng};
+    const paradas=r.stopsOrdenados.filter(function(s){ return Number.isFinite(Number(s.lat))&&Number.isFinite(Number(s.lon)); }).map(function(s){return {lat:Number(s.lat),lon:Number(s.lon)};});
+    const puntos=[base].concat(paradas,[base]);
+    const real = puntos.length<=25 ? await mapbox.calcularRutaRealMapbox(puntos) : null;
     if(real && esDistanciaPlausible(real.km, estimadoBaseKm)){
       r.distTotalKm=Math.round(real.km*10)/10; r.minutosRealesMapbox=Math.round(real.minutos); r._distanciaFuente='mapbox';
     }
